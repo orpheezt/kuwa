@@ -1,7 +1,11 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
+from kuwahara import validate_kernel
 from numba import njit
+
+NumbaMethod = Literal["default", "integral", "separable"]
+_VALID_METHODS = ("default", "integral", "separable")
 
 if TYPE_CHECKING:
     prange = range
@@ -10,12 +14,9 @@ else:
 
 
 @njit(parallel=True, fastmath=True)
-def kuwahara_filter_numba(image: np.ndarray, kernel_size: int = 5) -> np.ndarray:
+def _direct(image: np.ndarray, kernel_size: int = 5) -> np.ndarray:
     img = image
     kernel_sz = kernel_size
-    if kernel_sz % 2 == 0 or kernel_sz < 3:
-        raise ValueError("kernel_size must be an odd integer >= 3")
-
     h, w = img.shape[:2]
     is_multichannel = img.ndim == 3
     c = img.shape[2] if is_multichannel else 1
@@ -118,3 +119,82 @@ def kuwahara_filter_numba(image: np.ndarray, kernel_size: int = 5) -> np.ndarray
                 output[i, j] = sum_val / num_pixels
 
     return output
+
+
+@njit(parallel=True)
+def _box_integral(a: np.ndarray, n: int) -> np.ndarray:
+    h, w, c = a.shape
+    t = np.zeros((h + 1, w + 1, c), np.float64)
+    out = np.empty((h - n + 1, w - n + 1, c), np.float64)
+    for y in prange(h):
+        for z in range(w):
+            for k in range(c):
+                t[y + 1, z + 1, k] = t[y + 1, z, k] + a[y, z, k]
+    for z in prange(w):
+        for y in range(h):
+            for k in range(c):
+                t[y + 1, z + 1, k] += t[y, z + 1, k]
+    inv_area = 1.0 / (n * n)
+    for y in prange(h - n + 1):
+        for z in range(w - n + 1):
+            for k in range(c):
+                out[y, z, k] = (
+                    t[y + n, z + n, k] - t[y, z + n, k] - t[y + n, z, k] + t[y, z, k]
+                ) * inv_area
+    return out
+
+
+@njit(parallel=True)
+def _box_separable(a: np.ndarray, n: int) -> np.ndarray:
+    h, w, c = a.shape
+    out_w = w - n + 1
+    out_h = h - n + 1
+    t = np.zeros((h, out_w, c), np.float64)
+    out = np.empty((out_h, out_w, c), np.float64)
+    for y in prange(h):
+        for z in range(out_w):
+            for k in range(c):
+                val = 0.0
+                for i in range(n):
+                    val += a[y, z + i, k]
+                t[y, z, k] = val
+    inv_area = 1.0 / (n * n)
+    for y in prange(out_h):
+        for z in range(out_w):
+            for k in range(c):
+                val = 0.0
+                for i in range(n):
+                    val += t[y + i, z, k]
+                out[y, z, k] = val * inv_area
+    return out
+
+
+def kuwahara_filter_numba(
+    image: np.ndarray, kernel_size: int = 5, method: NumbaMethod = "default"
+) -> np.ndarray:
+    if method not in _VALID_METHODS:
+        raise ValueError(f"Unknown method: {method!r}")
+    h, w = image.shape[:2]
+    validate_kernel(h, w, kernel_size)
+    image = np.asarray(image, dtype=np.float32)
+    if method == "default":
+        return _direct(image, kernel_size)
+    r = kernel_size // 2
+    x = np.pad(image.reshape(h, w, -1), ((r, r), (r, r), (0, 0)), mode="reflect")
+    intensity = (
+        x @ [0.299, 0.587, 0.114] if x.shape[-1] == 3 else x.mean(-1, dtype=np.float64)
+    )
+    box_fn = _box_integral if method == "integral" else _box_separable
+    stats = box_fn(np.dstack((intensity, intensity**2, x)), r + 1)
+    var = stats[:, :, 1] - stats[:, :, 0] ** 2
+    best = np.full((h, w), np.inf)
+    out = np.empty((h, w, x.shape[-1]), np.float32)
+    for y in (0, r):
+        for z in (0, r):
+            region = np.s_[y : y + h, z : z + w]
+            take = var[region] < best
+            best[take] = var[region][take]
+            np.copyto(
+                out, stats[region][:, :, 2:], where=take[:, :, None], casting="unsafe"
+            )
+    return out.reshape(image.shape)

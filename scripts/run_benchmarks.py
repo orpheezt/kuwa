@@ -3,13 +3,15 @@
 # requires-python = ">=3.15"
 # dependencies = ["typer>=0.30.1", "pyyaml>=6.0.5"]
 # ///
+import hashlib
 import json
+import os
 import subprocess
 import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 import yaml
@@ -27,6 +29,7 @@ def run_bench(
     kernel_size: int,
     warmup: int,
     runs: int,
+    max_side: int | None = None,
     save_output_dir: str | None = None,
 ) -> dict | None:
     cmd_args = [
@@ -46,6 +49,8 @@ def run_bench(
         variant,
         "--json",
     ]
+    if max_side is not None:
+        cmd_args.extend(["--max-side", str(max_side)])
     if save_output_dir is not None:
         cmd_args.extend(["--save-output-dir", save_output_dir])
     try:
@@ -65,58 +70,40 @@ def _append_event(events_path: Path, event: dict) -> None:
         f.write(json.dumps(event, default=str) + "\n")
 
 
-def _load_completed(events_path: Path) -> set[tuple[str, str, str, int]]:
-    if not events_path.exists():
-        return set()
-    completed: set[tuple[str, str, str, int]] = set()
-    with open(events_path) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            ev = json.loads(line)
-            if ev.get("event") == "result":
-                completed.add(
-                    (
-                        ev["image"],
-                        ev["backend"],
-                        ev["variant"],
-                        ev["kernel_size"],
-                    )
-                )
-    return completed
+def digest(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def _has_results(run_dir: Path) -> bool:
-    events = run_dir / "run_events.jsonl"
-    if not events.exists():
-        return False
-    with open(events) as f:
-        return any(
-            json.loads(line).get("event") == "result" for line in f if line.strip()
-        )
+def checkpoint(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False))
+    tmp.replace(path)
 
 
-def _resolve_latest_run(runs_dir: Path) -> Path:
-    candidates = []
-    latest_link = runs_dir / "latest"
-    if latest_link.is_symlink() and latest_link.exists():
-        candidates.append(latest_link.resolve())
-    if runs_dir.is_dir():
-        for d in sorted(
-            (d for d in runs_dir.iterdir() if d.is_dir() and d.name != "latest"),
-            key=lambda d: d.stat().st_mtime,
-            reverse=True,
-        ):
-            if d not in candidates:
-                candidates.append(d)
-    for d in candidates:
-        if _has_results(d):
-            return d
-    if candidates:
-        return candidates[0]
-    print("No latest run to resume", file=sys.stderr)
-    raise typer.Exit(code=1)
+def key(row: dict[str, Any]) -> tuple[str, str, str, int]:
+    return (row["image"]["path"], row["backend"], row["variant"], row["kernel_size"])
+
+
+def select_run(
+    root: Path, resume: str | None, new: bool, signature: str
+) -> tuple[Path, dict[str, Any] | None]:
+    if new and resume:
+        raise typer.BadParameter("Choose --new or --resume")
+    candidate = root / (resume or "latest")
+    if not new and candidate.is_dir():
+        path = candidate / "data/benchmark_results.json"
+        if path.exists():
+            saved = json.loads(path.read_text())
+            if saved.get("metadata", {}).get("signature") == signature:
+                return candidate.resolve(), saved
+        if resume:
+            raise typer.BadParameter(
+                "Configuration, sources or environment changed. Use --new."
+            )
+    elif resume:
+        raise typer.BadParameter("Cannot find requested run")
+    return root / str(uuid.uuid7()), None
 
 
 def _load_config(config_path: Path) -> dict:
@@ -125,7 +112,7 @@ def _load_config(config_path: Path) -> dict:
     if cfg is None:
         print(f"Empty config: {config_path}", file=sys.stderr)
         raise typer.Exit(code=1)
-    required_keys = ["backends", "images"]
+    required_keys = ["backends", "images", "kernel_sizes"]
     for key in required_keys:
         if key not in cfg:
             print(f"Missing '{key}' in {config_path}", file=sys.stderr)
@@ -171,6 +158,7 @@ def run(
             help="Number of timed runs (overrides config)",
         ),
     ] = None,
+    max_side: Annotated[int | None, typer.Option(min=2)] = None,
     project: Annotated[
         str | None,
         typer.Option(
@@ -193,6 +181,7 @@ def run(
         ),
     ] = None,
 ) -> None:
+    os.environ.pop("VIRTUAL_ENV", None)
     config_path = Path(config).resolve()
     cfg = _load_config(config_path)
 
@@ -218,179 +207,132 @@ def run(
             print(f"No matching backends for --project {project}", file=sys.stderr)
             raise typer.Exit(code=1)
 
-    run_dir: Path | None = None
+    if max_side is None:
+        max_side = cfg.get("max_side")
+    if (
+        not image_list
+        or not ks_list
+        or runs < 1
+        or warmup < 0
+        or any(k < 3 or k % 2 == 0 for k in ks_list)
+    ):
+        raise typer.BadParameter(
+            "Require images, odd kernels >=3, runs >=1 and warmup >=0"
+        )
+    environments = {}
+    for directory, cmd, _ in backends:
+        environments[directory] = json.loads(
+            subprocess.check_output(
+                [
+                    "uv",
+                    "run",
+                    "--directory",
+                    str(PROJECT_ROOT / directory),
+                    cmd,
+                    "--environment",
+                ],
+                text=True,
+            )
+        )
+    sources = [Path(__file__)]
+    for directory in ["kuwahara", *environments]:
+        base = PROJECT_ROOT / directory
+        sources.extend((base / "src").rglob("*.py"))
+        sources.extend(
+            p for p in (base / "uv.lock", base / "pyproject.toml") if p.exists()
+        )
+    metadata = {
+        "benchmark_name": benchmark_name,
+        "config_path": str(config_path),
+        "images": image_list,
+        "kernel_sizes": ks_list,
+        "backends": [{"backend": b, "cmd": c, "variants": v} for b, c, v in backends],
+        "warmup": warmup,
+        "runs": runs,
+        "max_side": max_side,
+        "environments": environments,
+        "inputs": {p: digest(Path(p)) for p in image_list},
+        "sources": {str(p.relative_to(PROJECT_ROOT)): digest(p) for p in sources},
+    }
+    signature = hashlib.sha256(
+        json.dumps(metadata, sort_keys=True).encode()
+    ).hexdigest()
+    root = Path(os.environ.get("OUT_DIR", PROJECT_ROOT / "out")).resolve() / "runs"
+    run_dir, saved = select_run(root, resume, new, signature)
+    for name in ("data", "images", "plot"):
+        (run_dir / name).mkdir(parents=True, exist_ok=True)
+    path = run_dir / "data/benchmark_results.json"
+    payload: dict = saved or {
+        "metadata": dict(
+            metadata,
+            signature=signature,
+            run_id=run_dir.name,
+            timestamp=datetime.now(UTC).isoformat(),
+        ),
+        "results": [],
+    }
+    completed = {key(r) for r in payload["results"]}
 
-    if not new:
-        runs_dir = PROJECT_ROOT / "out" / "runs"
-        resume_id = "latest" if resume is None else resume
-        if resume_id == "latest":
-            try:
-                run_dir = _resolve_latest_run(runs_dir)
-            except typer.Exit:
-                if resume is not None:
-                    raise
-                run_dir = None
-        else:
-            candidate = runs_dir / resume_id
-            if not candidate.is_dir():
-                print(f"Run {resume_id} not found", file=sys.stderr)
-                raise typer.Exit(code=1)
-            run_dir = candidate
-
-    if run_dir is None:
-        run_id = str(uuid.uuid7())
-        run_dir = PROJECT_ROOT / "out" / "runs" / run_id
-        data_dir = run_dir / "data"
-        images_dir = run_dir / "images"
-        plot_dir = run_dir / "plot"
-        for d in [data_dir, images_dir, plot_dir]:
-            d.mkdir(parents=True, exist_ok=True)
-        events_path = run_dir / "run_events.jsonl"
+    def event(kind: str, **fields: Any) -> None:
         _append_event(
-            events_path,
-            {
-                "event": "started",
-                "timestamp": datetime.now(UTC).isoformat(),
-            },
-        )
-        completed = set()
-        existing_results = []
-        print(f"Run {run_id}", file=sys.stderr)
-    else:
-        data_dir = run_dir / "data"
-        images_dir = run_dir / "images"
-        events_path = run_dir / "run_events.jsonl"
-
-        completed = _load_completed(events_path)
-        _append_event(
-            events_path,
-            {
-                "event": "resumed",
-                "timestamp": datetime.now(UTC).isoformat(),
-            },
+            run_dir / "run_events.jsonl",
+            dict(event=kind, timestamp=datetime.now(UTC).isoformat(), **fields),
         )
 
-        results_path = data_dir / "benchmark_results.json"
-        existing_results = []
-        if results_path.exists():
-            with open(results_path) as f:
-                existing_payload = json.load(f)
-                existing_results = existing_payload.get("results", [])
-
-        print(
-            f"Resuming run {run_dir.name} — {len(completed)} combos already done",
-            file=sys.stderr,
-        )
-
-    results = list(existing_results)
-
+    if not saved:
+        checkpoint(path, payload)
+    event("resumed" if saved else "started")
+    link = root / f".latest-{uuid.uuid4()}"
+    link.symlink_to(run_dir.name, target_is_directory=True)
+    link.replace(root / "latest")
+    print(f"Run {run_dir.name} ({len(completed)} completed)", file=sys.stderr)
     try:
         for img in image_list:
             for ks in ks_list:
-                for backend_dir, cmd, variants in backends:
+                for directory, cmd, variants in backends:
                     for variant in variants:
-                        key = (img, backend_dir, variant, ks)
-                        if key in completed:
+                        combo = (img, directory, variant, ks)
+                        if combo in completed:
                             continue
-                        label = f"{backend_dir}/{variant}"
+                        fields = {
+                            "image": img,
+                            "backend": directory,
+                            "variant": variant,
+                            "kernel_size": ks,
+                        }
                         print(
-                            f"  {label} kernel_size={ks} image={Path(img).name} ...",
+                            f"{directory}/{variant} k={ks} {Path(img).name}",
                             file=sys.stderr,
                         )
                         data = run_bench(
-                            backend_dir,
+                            directory,
                             cmd,
                             variant,
                             img,
                             ks,
                             warmup,
                             runs,
-                            save_output_dir=str(images_dir),
+                            max_side,
+                            str(run_dir / "images"),
                         )
-                        if data is not None:
-                            results.append(data)
-                            _append_event(
-                                events_path,
-                                {
-                                    "event": "result",
-                                    "timestamp": datetime.now(UTC).isoformat(),
-                                    "image": img,
-                                    "backend": backend_dir,
-                                    "variant": variant,
-                                    "kernel_size": ks,
-                                },
-                            )
-                            payload = {
-                                "metadata": {
-                                    "run_id": run_dir.name,
-                                    "timestamp": datetime.now(UTC).isoformat(),
-                                    "benchmark_name": benchmark_name,
-                                    "config_path": str(config_path),
-                                    "images": image_list,
-                                    "kernel_sizes": ks_list,
-                                    "backends": [
-                                        {"backend": b[0], "cmd": b[1], "variants": b[2]}
-                                        for b in backends
-                                    ],
-                                    "warmup": warmup,
-                                    "runs": runs,
-                                },
-                                "results": results,
-                            }
-                            (data_dir / "benchmark_results.json").write_text(
-                                json.dumps(payload, indent=2)
-                            )
-
-        _append_event(
-            events_path,
-            {
-                "event": "complete",
-                "timestamp": datetime.now(UTC).isoformat(),
-            },
-        )
-        print(f"Completed {run_dir.name}", file=sys.stderr)
+                        if data is None:
+                            event("skipped", **fields)
+                            continue
+                        if key(data) != combo:
+                            raise ValueError("Unexpected result identity")
+                        payload["results"].append(data)
+                        checkpoint(path, payload)
+                        completed.add(combo)
+                        event("result", **fields)
+        if not completed:
+            raise typer.BadParameter("No available variants")
+        event("complete")
     except KeyboardInterrupt:
-        print("\nInterrupted", file=sys.stderr)
-        _append_event(
-            events_path,
-            {
-                "event": "interrupted",
-                "timestamp": datetime.now(UTC).isoformat(),
-            },
-        )
-        if results:
-            payload = {
-                "metadata": {
-                    "run_id": run_dir.name,
-                    "timestamp": datetime.now(UTC).isoformat(),
-                    "benchmark_name": benchmark_name,
-                    "config_path": str(config_path),
-                    "images": image_list,
-                    "kernel_sizes": ks_list,
-                    "backends": [
-                        {"backend": b[0], "cmd": b[1], "variants": b[2]}
-                        for b in backends
-                    ],
-                    "warmup": warmup,
-                    "runs": runs,
-                },
-                "results": results,
-            }
-            (data_dir / "benchmark_results.json").write_text(
-                json.dumps(payload, indent=2)
-            )
-        latest_link = PROJECT_ROOT / "out" / "runs" / "latest"
-        if latest_link.is_symlink() or latest_link.exists():
-            latest_link.unlink()
-        latest_link.symlink_to(run_dir, target_is_directory=True)
-        print(f"Partial results saved to {run_dir}", file=sys.stderr)
-        raise typer.Exit(code=0)
-
-    latest_link = PROJECT_ROOT / "out" / "runs" / "latest"
-    if latest_link.is_symlink() or latest_link.exists():
-        latest_link.unlink()
-    latest_link.symlink_to(run_dir, target_is_directory=True)
-    print(f"Updated {latest_link} -> {run_dir}", file=sys.stderr)
+        event("interrupted")
+        raise typer.Exit(130)
+    except Exception:
+        event("failed")
+        raise
 
 
 if __name__ == "__main__":

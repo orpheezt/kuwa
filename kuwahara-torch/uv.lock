@@ -417,11 +417,6 @@ dependencies = [
     { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'darwin'" },
 ]
 
-[package.optional-dependencies]
-turbine = [
-    { name = "iree-turbine" },
-]
-
 [package.dev-dependencies]
 dev = [
     { name = "ruff" },
@@ -432,11 +427,9 @@ dev = [
 requires-dist = [
     { name = "executorch", specifier = ">=1.7.0" },
     { name = "iree-turbine", specifier = ">=3.9.0" },
-    { name = "iree-turbine", marker = "extra == 'turbine'", specifier = ">=3.9.0" },
     { name = "kuwahara", editable = "../kuwahara" },
     { name = "torch", specifier = ">=2.16.0", index = "https://download.pytorch.org/whl/cpu" },
 ]
-provides-extras = ["turbine"]
 
 [package.metadata.requires-dev]
 dev = [

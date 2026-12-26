@@ -1,0 +1,10 @@
+name: quick
+images: ["assets/cowboy.jpg"]
+max_side: 256
+kernel_sizes: [5]
+warmup: 1
+runs: 3
+backends:
+  - {dir: kuwahara-torch, cmd: bench-torch, variants: [eager, direct, integral, separable]}
+  - {dir: kuwahara-jax, cmd: bench-jax, variants: [default, integral, separable]}
+  - {dir: kuwahara-numba, cmd: bench-numba, variants: [default, integral, separable]}

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import jax
 import jax.numpy as jnp
-from kuwahara import Dtype, gen_dummy
+from kuwahara import Dtype, gen_dummy, validate_kernel
 
 from ._kernel import _filter_jax
 
@@ -28,6 +28,7 @@ def export_model(
     output: str = "out/generated/jax",
     dtype: Dtype = Dtype.FLOAT32,
 ) -> None:
+    validate_kernel(height, width, kernel_size)
     out_dir = Path(output)
     out_dir.mkdir(parents=True, exist_ok=True)
 

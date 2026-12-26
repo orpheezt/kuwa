@@ -7,10 +7,10 @@ runs: 10
 backends:
   - dir: "kuwahara-torch"
     cmd: "bench-torch"
-    variants: ["eager", "inductor", "turbine_cpu"]
+    variants: ["eager", "direct", "integral", "separable", "inductor", "turbine_cpu"]
   - dir: "kuwahara-numba"
     cmd: "bench-numba"
-    variants: ["default"]
+    variants: ["default", "integral", "separable"]
   - dir: "kuwahara-jax"
     cmd: "bench-jax"
-    variants: ["default"]
+    variants: ["default", "integral", "separable"]
