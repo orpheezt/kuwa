@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.14"
-# dependencies = ["typer>=0.27.0", "matplotlib>=3.11.1"]
+# requires-python = ">=3.15"
+# dependencies = ["typer>=0.30.1", "matplotlib>=3.11.1"]
 # ///
 import json
 import sys

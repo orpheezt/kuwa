@@ -1,10 +1,10 @@
 [project]
 name = "kuwahara-jax"
 version = "0.1.0"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
-    "flatbuffers>=25.12.19",
-    "jax>=0.11.0",
+    "flatbuffers>=26.12.11",
+    "jax>=0.12.2",
     "kuwahara",
 ]
 
@@ -21,6 +21,6 @@ kuwahara = { path = "../kuwahara", editable = true }
 
 [dependency-groups]
 dev = [
-    "ruff>=0.16.0",
-    "ty>=0.0.65",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
 ]

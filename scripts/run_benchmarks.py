@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.14"
-# dependencies = ["typer>=0.27.0", "pyyaml>=6.0.3"]
+# requires-python = ">=3.15"
+# dependencies = ["typer>=0.30.1", "pyyaml>=6.0.5"]
 # ///
 import json
 import subprocess

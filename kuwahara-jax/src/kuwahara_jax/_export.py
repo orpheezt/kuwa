@@ -8,7 +8,7 @@ from kuwahara import Dtype, gen_dummy
 from ._kernel import _filter_jax
 
 
-def _to_jnp_dtype(dtype: Dtype) -> jnp.dtype:
+def _to_jnp_dtype(dtype: Dtype) -> jax.typing.DTypeLike:
     match dtype:
         case Dtype.FLOAT16:
             return jnp.float16
